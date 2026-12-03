@@ -49,8 +49,11 @@ static void dump_dictionary(const recovery_value *body, char *out, size_t capaci
                 break;
             }
             case OP_NULL: snprintf(entry, sizeof(entry), "%s=null", name); break;
-            default: snprintf(entry, sizeof(entry), "%s=<%s, %zu bytes/items>", name,
-                value->type == OP_DATA ? "data" : value->type == OP_ARRAY ? "array" : "dict", value->size ? value->size : value->count);
+            /* %lu + cast, not %zu: the MSVCRT runtime that Ubuntu's mingw-w64
+               targets rejects the C99 z length modifier. Counts here are small. */
+            default: snprintf(entry, sizeof(entry), "%s=<%s, %lu bytes/items>", name,
+                value->type == OP_DATA ? "data" : value->type == OP_ARRAY ? "array" : "dict",
+                (unsigned long)(value->size ? value->size : value->count));
         }
         size_t entry_len = strlen(entry);
         if (used + entry_len + 2 >= capacity) break;
