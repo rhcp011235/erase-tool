@@ -153,36 +153,13 @@ static void stop_scan(void) {
     SetWindowTextA(g_hwndScan, "Scan");
 }
 
-/* Modal PIN dialog, built in-memory (no .rc resource compiler needed).
-   Runs directly on the calling (worker) thread: Win32 allows creating and
-   pumping a dialog's own message loop from any thread, so this blocks the
-   session thread without needing to hand control back to the main thread. */
-static int prompt_dialog_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
-    switch (msg) {
-        case WM_INITDIALOG:
-            SetWindowTextA(GetDlgItem(hwnd, 100), "Enter the six-digit code shown on the device:");
-            return TRUE;
-        case WM_COMMAND:
-            if (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL) {
-                EndDialog(hwnd, LOWORD(wparam));
-                return TRUE;
-            }
-            break;
-    }
-    return FALSE;
-}
-
+/* Modal PIN dialog, built from plain child controls (no .rc resource
+   compiler and no hand-packed DLGTEMPLATE needed). Runs directly on the
+   calling (worker) thread: Win32 allows creating and pumping a window's own
+   message loop from any thread, so this blocks the session thread without
+   handing control back to the main thread. */
 static int gui_prompt(void *context, char code[7]) {
     (void)context;
-    struct {
-        DLGTEMPLATE header;
-        WORD menu, windowClass, title[16];
-    } template = {0};
-    /* Built with CreateWindowEx-equivalent child controls instead, simpler
-       than packing a full DLGTEMPLATE with items by hand: use a plain
-       owner-drawn window as a lightweight modal substitute. */
-    (void)template;
-
     char result[32] = {0};
     HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, "STATIC", "Enter code",
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
@@ -196,7 +173,9 @@ static int gui_prompt(void *context, char code[7]) {
         dlg, (HMENU)(INT_PTR)IDOK, GetModuleHandle(NULL), NULL);
     HWND cancel = CreateWindowExA(0, "BUTTON", "Cancel", WS_CHILD | WS_VISIBLE, 170, 80, 90, 28,
         dlg, (HMENU)(INT_PTR)IDCANCEL, GetModuleHandle(NULL), NULL);
-    (void)label;
+    /* Created for their side effect only; driven by their IDOK/IDCANCEL child
+       IDs in the message loop below, so the handles themselves go unused. */
+    (void)label; (void)ok; (void)cancel;
     SetFocus(edit);
     ShowWindow(dlg, SW_SHOW);
     int finished = 0, accepted = 0;
@@ -234,7 +213,10 @@ static DWORD WINAPI session_thread_proc(LPVOID param) {
     recovery_session session = {0};
     uint8_t key[64] = {0};
     int success = 0;
-    char buffer[256];
+    /* Must fit the prefix plus the full recovery_profile.raw dump (1024 bytes),
+       so the Windows log shows the same complete BasicConfig the macOS CLI and
+       GUI do rather than a truncated copy. */
+    char buffer[1152];
 
     if (!channel) goto done;
     post_log("Connecting...");

@@ -33,7 +33,9 @@ static void dump_dictionary(const recovery_value *body, char *out, size_t capaci
     for (size_t i = 0; i < body->count; ++i) {
         const recovery_value *key = body->children[2*i], *value = body->children[2*i+1];
         if (!key || key->type != OP_STRING) continue;
-        char entry[160];
+        /* Large enough that no case below can truncate: a string entry is at
+           most name(95) + ="" (3) + value(95) + NUL. */
+        char entry[256];
         char name[96]; size_t name_len = key->size < sizeof(name)-1 ? key->size : sizeof(name)-1;
         memcpy(name, key->bytes, name_len); name[name_len] = 0;
         if (!value) snprintf(entry, sizeof(entry), "%s=<null>", name);

@@ -1,6 +1,6 @@
 # Validation record
 
-Both native macOS and Windows x64 cross-builds compile and link in Release mode with `-Wall -Wextra -Werror` (macOS CommonCrypto deprecation warnings excluded). Test assertions are explicitly enabled in Release builds.
+Both native macOS and Windows x64 cross-builds compile and link in Release mode with `-Wall -Wextra -Werror` (macOS CommonCrypto deprecation warnings excluded). These flags are set by the build itself (the `RECOVERY_WERROR` option, on by default) and enforced in CI, so a warning fails the build on every platform rather than scrolling past. Turning them on surfaced and fixed a latent format-truncation in the Windows GUI status log, which had been copying the full device-reported BasicConfig into a buffer too small to hold it. Test assertions are explicitly enabled in Release builds.
 
 Validated offline:
 
@@ -8,7 +8,8 @@ Validated offline:
 - CTest session suite: multiple messages, nonce progression, replay rejection, altered ciphertext/header rejection.
 - CTest recovery suite: request structure and profile gate. It does not execute an erase.
 - CTest recovery-flow suite: authenticated simulated responses, single EACS request, profile mismatch, success/failure/unknown outcomes.
-- All four suites pass on macOS with AddressSanitizer and UndefinedBehaviorSanitizer.
+- All four suites pass on macOS with AddressSanitizer and UndefinedBehaviorSanitizer (`-fno-sanitize-recover=all`, so a finding fails the run); CI re-runs this build on every push.
+- The recovery suite directly exercises BasicConfig decoding: a matching response, a response for a different transaction, a wrong message type, a response missing a required field, and malformed bytes, plus the `recovery_profile.raw` dump that preserves device-reported flags no client gates on.
 - Independent Python oracle: 216 full-width arithmetic and alias cases, five exponentiation cases.
 - Independent Python SRP server: shared secret and proof calculations, full M1 to M4 exchange, altered M4 rejection.
 - Independent Python cryptography comparison: 40 ChaCha20-Poly1305 cases and tag-tamper rejection.

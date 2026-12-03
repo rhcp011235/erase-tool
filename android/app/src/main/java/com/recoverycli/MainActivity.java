@@ -87,6 +87,7 @@ public final class MainActivity extends Activity {
     private ListView deviceListView;
     private DeviceListAdapter deviceAdapter;
     private TextView logView;
+    private ScrollView logScroll;
     private Button scanButton, configButton, eraseButton;
 
     @Override
@@ -188,7 +189,7 @@ public final class MainActivity extends Activity {
         logLabelParams.topMargin = 16;
         root.addView(logLabel, logLabelParams);
 
-        ScrollView logScroll = new ScrollView(this);
+        logScroll = new ScrollView(this);
         logScroll.setBackgroundColor(COLOR_CARD);
         logView = new TextView(this);
         logView.setTextColor(COLOR_TEXT_MUTED);
@@ -223,6 +224,8 @@ public final class MainActivity extends Activity {
     private void log(String message) {
         mainHandler.post(() -> {
             logView.append(message + "\n");
+            // Keep the newest line in view as a session fills the log.
+            logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
         });
     }
 

@@ -2,6 +2,24 @@ cmake_minimum_required(VERSION 3.16)
 project(recovery_cli LANGUAGES C)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+
+# Warnings-as-errors across every target in this build. CommonCrypto on macOS
+# is deprecated in favour of CryptoKit but still supported, and we deliberately
+# use it, so its deprecation notices are the one exclusion (same carve-out
+# VALIDATION.md records). RECOVERY_WERROR can be switched off for bisecting a
+# new toolchain's warnings without editing this file.
+option(RECOVERY_WERROR "Treat warnings as errors" ON)
+if(MSVC)
+  add_compile_options(/W4)
+  if(RECOVERY_WERROR)
+    add_compile_options(/WX)
+  endif()
+else()
+  add_compile_options(-Wall -Wextra -Wno-deprecated-declarations)
+  if(RECOVERY_WERROR)
+    add_compile_options(-Werror)
+  endif()
+endif()
 add_library(recovery_protocol STATIC src/buffer.c src/framing.c src/opack.c src/opack_decode.c src/advertisement.c src/hci.c src/l2cap.c src/channel.c src/sdu.c src/crypto.c src/bignum.c src/session_keys.c src/srp.c src/pairing.c src/chacha.c src/poly1305.c src/aead.c src/session.c src/recovery.c)
 target_include_directories(recovery_protocol PUBLIC src)
 include(CTest)

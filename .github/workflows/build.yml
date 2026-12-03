@@ -28,6 +28,16 @@ jobs:
       - name: Run offline tests
         run: ctest --test-dir build-mac --output-on-failure
 
+      # Same four suites under AddressSanitizer + UndefinedBehaviorSanitizer,
+      # host arch only (sanitizers don't combine with a universal build), with
+      # recovery disabled so any finding fails the job instead of just logging.
+      - name: Sanitizer build and tests
+        run: |
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all"
+          cmake --build build-san --target protocol_tests session_tests recovery_tests recovery_flow_tests
+          ctest --test-dir build-san --output-on-failure
+
       - name: Package
         run: |
           mkdir -p dist-macos
@@ -80,6 +90,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          # Caches ~/.gradle/caches and wrapper dists between runs, so a green
+          # build stops re-fetching every dependency from Maven Central -- which
+          # is what produced the transient HTTP 429 that once failed this job.
+          cache: gradle
 
       - name: Install Android SDK packages
         run: |
