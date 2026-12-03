@@ -1,0 +1,31 @@
+# Build output
+/build-mac/
+/build-win/
+/build/
+/dist/
+
+# Third-party binaries and decompiled analysis -- not ours to redistribute
+/recovered/
+/SK/
+*.exe
+*.dmg
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+
+# AppleDouble sidecar files (this tree sometimes lives on an NFS mount)
+._*
+.DS_Store
+
+# Android
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/.idea/
+*.iml
+
+# Editors
+.vscode/
