@@ -41,6 +41,14 @@ static NSColor *ColorHex(NSString *hex) {
 @property(nonatomic,strong) CBPeripheral *connectingPeripheral;
 @property(nonatomic,strong) CBL2CAPChannel *channel;
 @property(nonatomic) BOOL scanning, sessionActive, connectFailed;
+@property(nonatomic,strong) NSButton *disconnectButton;
+// A paired, config-checked session left open after "Pair + Check", so "Erase"
+// can reuse it without a second pairing. heldSession/heldStream are a malloc'd
+// recovery_session and the recovery_stream it points at; both must outlive the
+// button click, so they are freed together in teardownHeldSession.
+@property(nonatomic) BOOL sessionHeld;
+@property(nonatomic,assign) void *heldSession;
+@property(nonatomic,assign) void *heldStream;
 @end
 
 @implementation AppDelegate
@@ -66,8 +74,11 @@ static NSColor *ColorHex(NSString *hex) {
 - (void)updateControls {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL hasSelection = self.tableView.selectedRow >= 0;
-        self.configButton.enabled = hasSelection && !self.sessionActive;
-        self.eraseButton.enabled = hasSelection && !self.sessionActive;
+        // Check only when nothing is held yet; erase works off a held session or
+        // a fresh selection; disconnect only when a session is actually held.
+        self.configButton.enabled = hasSelection && !self.sessionActive && !self.sessionHeld;
+        self.eraseButton.enabled = !self.sessionActive && (self.sessionHeld || hasSelection);
+        self.disconnectButton.enabled = self.sessionHeld && !self.sessionActive;
         self.scanButton.title = self.scanning ? @"Stop scan" : @"Scan";
     });
 }
@@ -128,10 +139,15 @@ static NSColor *ColorHex(NSString *hex) {
     [root addSubview:self.configButton];
 
     self.eraseButton = [NSButton buttonWithTitle:@"ERASE (irreversible)" target:self action:@selector(confirmErase)];
-    self.eraseButton.frame = NSMakeRect(24, 260, 370, 30);
+    self.eraseButton.frame = NSMakeRect(24, 260, 276, 30);
     self.eraseButton.enabled = NO;
     self.eraseButton.contentTintColor = ColorHex(@"EF4444");
     [root addSubview:self.eraseButton];
+
+    self.disconnectButton = [NSButton buttonWithTitle:@"Disconnect" target:self action:@selector(disconnectHeld)];
+    self.disconnectButton.frame = NSMakeRect(310, 260, 286, 30);
+    self.disconnectButton.enabled = NO;
+    [root addSubview:self.disconnectButton];
 
     NSTextField *logLabel = [NSTextField labelWithString:@"Log"];
     logLabel.textColor = ColorHex(@"94A3B8");
@@ -170,7 +186,14 @@ static NSColor *ColorHex(NSString *hex) {
     return field;
 }
 
-- (void)tableViewSelectionDidChange:(NSNotification *)notification { [self updateControls]; }
+- (void)tableViewSelectionDidChange:(NSNotification *)notification {
+    // A held session belongs to one device; picking another drops it.
+    if (self.sessionHeld && !self.sessionActive) {
+        [self log:@"Selection changed; dropping the held session."];
+        [self teardownHeldSession];
+    }
+    [self updateControls];
+}
 
 #pragma mark - Scanning
 
@@ -180,6 +203,7 @@ static NSColor *ColorHex(NSString *hex) {
         [self log:@"Bluetooth is not powered on."];
         return;
     }
+    if (self.sessionHeld) [self teardownHeldSession];
     [self.rows removeAllObjects];
     [self.tableView reloadData];
     [self setStatus:@"SCANNING" color:@"0284C7"];
@@ -227,41 +251,157 @@ static NSColor *ColorHex(NSString *hex) {
 #pragma mark - Connect / pair / erase
 
 - (void)confirmErase {
-    NSInteger row = self.tableView.selectedRow;
-    if (row < 0) return;
+    BOOL held = self.sessionHeld;
+    if (!held && self.tableView.selectedRow < 0) return;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = @"Erase device?";
-    alert.informativeText = @"This sends the real erase command. It is irreversible. Continue?";
+    alert.informativeText = held
+        ? @"This sends the real erase command over the pairing you already established. It is irreversible. Continue?"
+        : @"This will pair with the selected device and then send the real erase command. It is irreversible. Continue?";
     [alert addButtonWithTitle:@"Erase"];
     [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal] == NSAlertFirstButtonReturn) [self runSessionErase:YES];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    if (held) [self runEraseHeld]; else [self runEraseFresh];
 }
 
-- (void)runConfig { [self runSessionErase:NO]; }
-
-- (void)runSessionErase:(BOOL)erase {
-    NSInteger row = self.tableView.selectedRow;
-    if (row < 0 || row >= (NSInteger)self.rows.count) return;
-    PeerRow *peer = self.rows[row];
+// Connect to a selected peer and open its L2CAP channel, then hand the channel
+// (or nil on failure) to `completion` on a background queue.
+- (void)openChannelForPeer:(PeerRow *)peer completion:(void (^)(CBL2CAPChannel *))completion {
     [self stopScan];
-    self.sessionActive = YES;
     self.connectFailed = NO;
+    self.channel = nil;
     [self setStatus:@"CONNECTING" color:@"F59E0B"];
-    [self updateControls];
     self.connectingPeripheral = peer.peripheral;
     self.connectingPeripheral.delegate = self;
     [self.central connectPeripheral:self.connectingPeripheral options:nil];
-
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
         while (!self.channel && !self.connectFailed && deadline.timeIntervalSinceNow > 0) usleep(50000);
-        if (!self.channel) {
-            [self log:@"Could not open the L2CAP channel."];
-            [self finishSession:NO];
-            return;
-        }
-        [self runProtocolOverChannel:self.channel erase:erase];
+        completion(self.channel);
     });
+}
+
+// "Pair + Check": pair, read BasicConfig, and KEEP the session open so Erase can
+// reuse it. Any failure frees the allocations and tears the connection down.
+- (void)runConfig {
+    NSInteger row = self.tableView.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.rows.count || self.sessionHeld) return;
+    PeerRow *peer = self.rows[row];
+    self.sessionActive = YES;
+    [self updateControls];
+    [self openChannelForPeer:peer completion:^(CBL2CAPChannel *channel) {
+        if (!channel) { [self log:@"Could not open the L2CAP channel."]; [self finishSession:NO]; return; }
+        recovery_stream *stream = calloc(1, sizeof(*stream));
+        recovery_session *session = calloc(1, sizeof(*session));
+        if (!stream || !session) { free(stream); free(session); [self log:@"Out of memory."]; [self finishSession:NO]; return; }
+        if (![self pairOverChannel:channel intoSession:session stream:stream]) {
+            free(stream); free(session); [self finishSession:NO]; return;
+        }
+        uint32_t transaction; recovery_random(&transaction, sizeof(transaction)); transaction &= 0x7fffffff;
+        recovery_profile profile;
+        if (recovery_basicconfig(session, transaction, &profile)) {
+            [self log:@"BasicConfig failed."];
+            recovery_session_free(session); free(session); free(stream);
+            [self finishSession:NO]; return;
+        }
+        [self log:[NSString stringWithFormat:@"RecoveryMenu=%d version=%d messaging=%d OOB=%d EACS=%d",
+            profile.recovery_menu, profile.version, profile.messaging, profile.oob, profile.eacs]];
+        [self log:[NSString stringWithFormat:@"Full device-reported BasicConfig: %s", profile.raw]];
+        self.heldSession = session; self.heldStream = stream;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.sessionHeld = YES; self.sessionActive = NO;
+            [self setStatus:@"PAIRED" color:@"22C55E"];
+            [self log:@"Session kept open. Erase will reuse this pairing with no second code."];
+            [self updateControls];
+        });
+    }];
+}
+
+// "Erase" with no prior check: pair fresh, erase, tear down. recovery_erase does
+// its own BasicConfig gate first, so the config check still runs before EACS.
+- (void)runEraseFresh {
+    NSInteger row = self.tableView.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.rows.count) return;
+    PeerRow *peer = self.rows[row];
+    self.sessionActive = YES;
+    [self updateControls];
+    [self openChannelForPeer:peer completion:^(CBL2CAPChannel *channel) {
+        if (!channel) { [self log:@"Could not open the L2CAP channel."]; [self finishSession:NO]; return; }
+        recovery_stream *stream = calloc(1, sizeof(*stream));
+        recovery_session *session = calloc(1, sizeof(*session));
+        if (!stream || !session) { free(stream); free(session); [self log:@"Out of memory."]; [self finishSession:NO]; return; }
+        if (![self pairOverChannel:channel intoSession:session stream:stream]) {
+            free(stream); free(session); [self finishSession:NO]; return;
+        }
+        [self setStatus:@"ERASING" color:@"EF4444"];
+        uint32_t transaction; recovery_random(&transaction, sizeof(transaction)); transaction &= 0x7fffffff;
+        char state[128];
+        recovery_erase_result outcome = recovery_erase(session, transaction, state, sizeof(state));
+        [self reportEraseOutcome:outcome state:state];
+        recovery_session_free(session); free(session); free(stream);
+        [self closeConnection];
+    }];
+}
+
+// "Erase" reusing the session left open by "Pair + Check": no second pairing.
+- (void)runEraseHeld {
+    if (!self.sessionHeld || !self.heldSession) return;
+    self.sessionActive = YES;
+    [self updateControls];
+    [self setStatus:@"ERASING" color:@"EF4444"];
+    [self log:@"Sending erase over the existing pairing..."];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        recovery_session *session = (recovery_session *)self.heldSession;
+        uint32_t transaction; recovery_random(&transaction, sizeof(transaction)); transaction &= 0x7fffffff;
+        char state[128];
+        recovery_erase_result outcome = recovery_erase(session, transaction, state, sizeof(state));
+        [self reportEraseOutcome:outcome state:state];
+        [self teardownHeldSession];
+    });
+}
+
+- (void)disconnectHeld {
+    if (!self.sessionHeld) return;
+    [self log:@"Disconnecting held session."];
+    [self setStatus:@"READY" color:@"161B22"];
+    [self teardownHeldSession];
+}
+
+// Free a held session (and the stream it points at) and drop the connection.
+- (void)teardownHeldSession {
+    recovery_session *session = (recovery_session *)self.heldSession;
+    recovery_stream *stream = (recovery_stream *)self.heldStream;
+    self.heldSession = NULL; self.heldStream = NULL;
+    if (session) { recovery_session_free(session); free(session); }
+    free(stream);
+    [self closeConnection];
+}
+
+- (void)closeConnection {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.connectingPeripheral) [self.central cancelPeripheralConnection:self.connectingPeripheral];
+        self.channel = nil;
+        self.connectingPeripheral = nil;
+        self.sessionActive = NO;
+        self.sessionHeld = NO;
+        [self updateControls];
+    });
+}
+
+- (void)reportEraseOutcome:(recovery_erase_result)outcome state:(const char *)state {
+    if (outcome == RECOVERY_ERASE_REPORTED_SUCCESS) {
+        [self log:@"Device reported EACSSuccess. Verify erase completion on its screen."];
+        [self setStatus:@"DONE" color:@"22C55E"];
+    } else if (outcome == RECOVERY_ERASE_NOT_SENT) {
+        [self log:@"Erase was not sent: recovery configuration did not match."];
+        [self setStatus:@"FAILED" color:@"EF4444"];
+    } else if (outcome == RECOVERY_ERASE_REPORTED_FAILURE) {
+        [self log:[NSString stringWithFormat:@"Device reported: %s", state]];
+        [self setStatus:@"FAILED" color:@"EF4444"];
+    } else {
+        [self log:@"Erase outcome unknown after sending; inspect the device before any retry."];
+        [self setStatus:@"FAILED" color:@"EF4444"];
+    }
 }
 
 - (void)centralManager:(CBCentralManager *)central didConnectPeripheral:(CBPeripheral *)peripheral {
@@ -337,60 +477,24 @@ static int gui_prompt(void *context, char code[7]) {
     return 0;
 }
 
-- (void)runProtocolOverChannel:(CBL2CAPChannel *)channel erase:(BOOL)erase {
-    recovery_stream stream = {0};
-    stream.context = (__bridge void *)channel;
-    stream.read_exact = gui_read_exact;
-    stream.write_exact = gui_write_exact;
-    recovery_session session = {0};
+// Build the stream over `channel` and run Pair-Setup into `session`. Returns YES
+// on a verified, key-initialised session. Defined after the gui_* C functions so
+// it can reference them; callers above reach it by ordinary method dispatch.
+- (BOOL)pairOverChannel:(CBL2CAPChannel *)channel intoSession:(recovery_session *)session stream:(recovery_stream *)stream {
+    stream->context = (__bridge void *)channel;
+    stream->read_exact = gui_read_exact;
+    stream->write_exact = gui_write_exact;
     uint8_t key[64] = {0};
-
     [self setStatus:@"PAIRING" color:@"0284C7"];
     [self log:@"Starting pairing..."];
-    if (recovery_pair(&stream, gui_prompt, (__bridge void *)self, key) || recovery_session_init(&session, &stream, key)) {
+    if (recovery_pair(stream, gui_prompt, (__bridge void *)self, key) || recovery_session_init(session, stream, key)) {
         [self log:@"Pairing or session setup failed."];
         recovery_zero(key, sizeof(key));
-        [self finishSession:NO];
-        return;
+        return NO;
     }
     recovery_zero(key, sizeof(key));
     [self log:@"Secure session established."];
-
-    uint32_t transaction;
-    recovery_random(&transaction, sizeof(transaction));
-    transaction &= 0x7fffffff;
-
-    if (!erase) {
-        recovery_profile profile;
-        if (recovery_basicconfig(&session, transaction, &profile)) {
-            [self log:@"BasicConfig failed."];
-            [self finishSession:NO];
-            recovery_session_free(&session);
-            return;
-        }
-        [self log:[NSString stringWithFormat:@"RecoveryMenu=%d version=%d messaging=%d OOB=%d EACS=%d",
-            profile.recovery_menu, profile.version, profile.messaging, profile.oob, profile.eacs]];
-        [self log:[NSString stringWithFormat:@"Full device-reported BasicConfig: %s", profile.raw]];
-        [self finishSession:YES];
-    } else {
-        [self setStatus:@"ERASING" color:@"EF4444"];
-        char state[128];
-        recovery_erase_result outcome = recovery_erase(&session, transaction, state, sizeof(state));
-        if (outcome == RECOVERY_ERASE_REPORTED_SUCCESS) {
-            [self log:@"Device reported EACSSuccess. Verify erase completion on its screen."];
-            [self finishSession:YES];
-        } else if (outcome == RECOVERY_ERASE_NOT_SENT) {
-            [self log:@"Erase was not sent: recovery configuration did not match."];
-            [self finishSession:NO];
-        } else if (outcome == RECOVERY_ERASE_REPORTED_FAILURE) {
-            [self log:[NSString stringWithFormat:@"Device reported: %s", state]];
-            [self finishSession:NO];
-        } else {
-            [self log:@"Erase outcome unknown after sending; inspect the device before any retry."];
-            [self finishSession:NO];
-        }
-    }
-    recovery_session_free(&session);
+    return YES;
 }
 
 - (void)finishSession:(BOOL)success {
@@ -400,6 +504,7 @@ static int gui_prompt(void *context, char code[7]) {
         self.channel = nil;
         self.connectingPeripheral = nil;
         self.sessionActive = NO;
+        self.sessionHeld = NO;
         [self updateControls];
     });
 }

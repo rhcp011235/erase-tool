@@ -63,59 +63,9 @@ public final class NearbyRecoverySession {
 
     /** Pairs, reads BasicConfig, and -- ONLY if explicitly asked -- sends NeRDCommandEACS (the erase). */
     public void run(boolean sendEraseCommand) {
-        Object reportedState;
         try {
-            ByteArrayOutputStream m1Tlv = new ByteArrayOutputStream();
-            writeTlv8(m1Tlv, 0, new byte[]{0});
-            writeTlv8(m1Tlv, 6, new byte[]{1});
-            writeTlv8(m1Tlv, 19, new byte[]{16});
-            callback.onLog("Requesting pairing code from target device...");
-            sendUnencryptedPairSetup(SkConnectionFraming.FRAME_PS_START, m1Tlv.toByteArray());
-
-            Map<Integer, byte[]> m2 = readPairSetupTlv(SkConnectionFraming.FRAME_PS_START);
-            byte[] salt = m2.get(2);
-            byte[] serverPublicB = m2.get(3);
-            if (salt == null || serverPublicB == null)
-                throw new IOException("Target device did not send valid pairing information.");
-
-            callback.onLog("Pairing code is now shown on the target device screen.");
-            String code = callback.onRequestPairingPin();
-            if (code == null) { callback.onSessionFinished(false, "Erase cancelled by user."); return; }
-            if (!code.matches("^[0-9]{6}$")) { callback.onSessionFinished(false, "Invalid PIN format. Please enter 6 digits."); return; }
-
-            callback.onLog("Verifying 6-digit pairing code...");
-            CryptoUtils.SrpSessionKeys srp = CryptoUtils.computeSrpClientKeys(salt, serverPublicB, code);
-
-            ByteArrayOutputStream m3Tlv = new ByteArrayOutputStream();
-            writeTlv8(m3Tlv, 6, new byte[]{3});
-            writeTlv8(m3Tlv, 3, srp.clientPublicA);
-            writeTlv8(m3Tlv, 4, srp.clientProofM1);
-            sendUnencryptedPairSetup(SkConnectionFraming.FRAME_PS_NEXT, m3Tlv.toByteArray());
-
-            byte[] serverProofM2 = readPairSetupTlv(SkConnectionFraming.FRAME_U_OPACK).get(4);
-            if (serverProofM2 == null || !MessageDigest.isEqual(serverProofM2, srp.expectedServerProofM2))
-                throw new IOException("Incorrect pairing PIN. Please check the screen and try again.");
-            callback.onLog("Pairing verified successfully.");
-
-            cipherState = new SkConnectionFraming.StreamCipherState(
-                    CryptoUtils.hkdfSha512(srp.sharedSecretK, null, CryptoUtils.HKDF_CLIENT_ENCRYPT_INFO),
-                    CryptoUtils.hkdfSha512(srp.sharedSecretK, null, CryptoUtils.HKDF_SERVER_ENCRYPT_INFO));
-            callback.onLog("Secure session established.");
-
-            LinkedHashMap<String, Object> basicConfigRequest = new LinkedHashMap<>();
-            basicConfigRequest.put("NeRDVersionKey", 2L);
-            basicConfigRequest.put("NeRDSupportsMessaging", Boolean.TRUE);
-            basicConfigRequest.put("NeRDSupportsOOBMessaging", Boolean.TRUE);
-            int basicConfigTransaction = nextTransactionId();
-            callback.onLog("Checking device recovery readiness...");
-            LinkedHashMap<Object, Object> basicConfigMessage = new LinkedHashMap<>();
-            basicConfigMessage.put(1L, 2L);
-            basicConfigMessage.put(2L, basicConfigRequest);
-            basicConfigMessage.put(3L, "_bsCf");
-            basicConfigMessage.put(4L, (long) basicConfigTransaction);
-            sendEncryptedOpack(basicConfigMessage);
-
-            Map<String, Object> profile = readBasicConfigResponse(basicConfigTransaction);
+            establishSession();
+            Map<String, Object> profile = fetchBasicConfig();
             boolean audited = isAuditedBasicConfig(profile);
             callback.onBasicConfigReceived(profile, audited);
             if (!audited) {
@@ -126,45 +76,152 @@ public final class NearbyRecoverySession {
                 callback.onSessionFinished(true, "BasicConfig read successfully. No erase command was sent.");
                 return;
             }
-
-            if (eacsAlreadySent) throw new IllegalStateException("Erase request already sent.");
-            eacsAlreadySent = true;
-            LinkedHashMap<String, Object> eacsCommand = new LinkedHashMap<>();
-            eacsCommand.put("NeRDCommand", "NeRDCommandEACS");
-            int eacsTransaction = nextTransactionId();
-            callback.onLog("Sending erase command to device...");
-            LinkedHashMap<Object, Object> eacsMessage = new LinkedHashMap<>();
-            eacsMessage.put(1L, 1L);
-            eacsMessage.put(2L, eacsCommand);
-            eacsMessage.put(3L, "osrEventID");
-            eacsMessage.put(4L, (long) eacsTransaction);
-            sendEncryptedOpack(eacsMessage);
-
-            callback.onLog("Waiting for device confirmation...");
-            while (true) {
-                Map<Object, Object> message = readEncryptedOpack();
-                Object type = message.get(1L);
-                if ((type instanceof Number ? ((Number) type).longValue() : -1L) != 1) continue;
-                Object event = message.get(3L);
-                Object body = message.get(2L);
-                if ("osrEventID".equals(event) && body instanceof Map) {
-                    Object state = ((Map<?, ?>) body).get("NeRDState");
-                    if (state instanceof String) { reportedState = state; break; }
-                }
-            }
-            String state = (String) reportedState;
-            if ("NeRDStateEACSSuccess".equals(state)) {
-                callback.onLog("Device confirmed erase request. Finalizing...");
-                callback.onSessionFinished(true, "Erase started successfully. Your device will now reboot and wipe.");
-            } else if ("NeRDStateEACSFailed".equals(state)) {
-                callback.onSessionFinished(false, "Device declined the erase request.");
-            } else {
-                callback.onSessionFinished(false, "Unexpected device status received.");
-            }
+            sendEacsAndAwait();
         } catch (Exception e) {
-            String message = (e.getMessage() != null ? e.getMessage() : "Connection interrupted.")
-                    + (eacsAlreadySent ? " (Erase command was already sent -- please watch the target screen.)" : "");
-            callback.onSessionFinished(false, message);
+            callback.onSessionFinished(false, describe(e));
+        }
+    }
+
+    /**
+     * Pairs and reads BasicConfig, then leaves the encrypted session OPEN so a
+     * later eraseOnHeldSession() can reuse it without pairing again (no second
+     * code). Returns true only if the device passed the audit gate. The caller
+     * keeps the underlying socket open; call eraseOnHeldSession() or drop it.
+     */
+    public boolean pairAndCheck() {
+        try {
+            establishSession();
+            Map<String, Object> profile = fetchBasicConfig();
+            boolean audited = isAuditedBasicConfig(profile);
+            callback.onBasicConfigReceived(profile, audited);
+            if (!audited) {
+                callback.onSessionFinished(false, "Target device is not ready for recovery erase. No action was taken.");
+                return false;
+            }
+            callback.onLog("Session kept open. Erase will reuse this pairing with no second code.");
+            return true;
+        } catch (Exception e) {
+            callback.onSessionFinished(false, describe(e));
+            return false;
+        }
+    }
+
+    /**
+     * Sends the erase over a session already established by pairAndCheck(). It
+     * re-reads and re-audits BasicConfig immediately before EACS, so the gate
+     * still runs right before the command even on the reused path.
+     */
+    public void eraseOnHeldSession() {
+        try {
+            Map<String, Object> profile = fetchBasicConfig();
+            boolean audited = isAuditedBasicConfig(profile);
+            callback.onBasicConfigReceived(profile, audited);
+            if (!audited) {
+                callback.onSessionFinished(false, "Target device is not ready for recovery erase. No action was taken.");
+                return;
+            }
+            sendEacsAndAwait();
+        } catch (Exception e) {
+            callback.onSessionFinished(false, describe(e));
+        }
+    }
+
+    private String describe(Exception e) {
+        return (e.getMessage() != null ? e.getMessage() : "Connection interrupted.")
+                + (eacsAlreadySent ? " (Erase command was already sent -- please watch the target screen.)" : "");
+    }
+
+    /** Pair-Setup (SRP M1-M4) through to a keyed, encrypted session. */
+    private void establishSession() throws IOException, GeneralSecurityException {
+        ByteArrayOutputStream m1Tlv = new ByteArrayOutputStream();
+        writeTlv8(m1Tlv, 0, new byte[]{0});
+        writeTlv8(m1Tlv, 6, new byte[]{1});
+        writeTlv8(m1Tlv, 19, new byte[]{16});
+        callback.onLog("Requesting pairing code from target device...");
+        sendUnencryptedPairSetup(SkConnectionFraming.FRAME_PS_START, m1Tlv.toByteArray());
+
+        Map<Integer, byte[]> m2 = readPairSetupTlv(SkConnectionFraming.FRAME_PS_START);
+        byte[] salt = m2.get(2);
+        byte[] serverPublicB = m2.get(3);
+        if (salt == null || serverPublicB == null)
+            throw new IOException("Target device did not send valid pairing information.");
+
+        callback.onLog("Pairing code is now shown on the target device screen.");
+        String code = callback.onRequestPairingPin();
+        if (code == null) throw new IOException("Erase cancelled by user.");
+        if (!code.matches("^[0-9]{6}$")) throw new IOException("Invalid PIN format. Please enter 6 digits.");
+
+        callback.onLog("Verifying 6-digit pairing code...");
+        CryptoUtils.SrpSessionKeys srp = CryptoUtils.computeSrpClientKeys(salt, serverPublicB, code);
+
+        ByteArrayOutputStream m3Tlv = new ByteArrayOutputStream();
+        writeTlv8(m3Tlv, 6, new byte[]{3});
+        writeTlv8(m3Tlv, 3, srp.clientPublicA);
+        writeTlv8(m3Tlv, 4, srp.clientProofM1);
+        sendUnencryptedPairSetup(SkConnectionFraming.FRAME_PS_NEXT, m3Tlv.toByteArray());
+
+        byte[] serverProofM2 = readPairSetupTlv(SkConnectionFraming.FRAME_U_OPACK).get(4);
+        if (serverProofM2 == null || !MessageDigest.isEqual(serverProofM2, srp.expectedServerProofM2))
+            throw new IOException("Incorrect pairing PIN. Please check the screen and try again.");
+        callback.onLog("Pairing verified successfully.");
+
+        cipherState = new SkConnectionFraming.StreamCipherState(
+                CryptoUtils.hkdfSha512(srp.sharedSecretK, null, CryptoUtils.HKDF_CLIENT_ENCRYPT_INFO),
+                CryptoUtils.hkdfSha512(srp.sharedSecretK, null, CryptoUtils.HKDF_SERVER_ENCRYPT_INFO));
+        callback.onLog("Secure session established.");
+    }
+
+    private Map<String, Object> fetchBasicConfig() throws IOException, GeneralSecurityException {
+        LinkedHashMap<String, Object> basicConfigRequest = new LinkedHashMap<>();
+        basicConfigRequest.put("NeRDVersionKey", 2L);
+        basicConfigRequest.put("NeRDSupportsMessaging", Boolean.TRUE);
+        basicConfigRequest.put("NeRDSupportsOOBMessaging", Boolean.TRUE);
+        int basicConfigTransaction = nextTransactionId();
+        callback.onLog("Checking device recovery readiness...");
+        LinkedHashMap<Object, Object> basicConfigMessage = new LinkedHashMap<>();
+        basicConfigMessage.put(1L, 2L);
+        basicConfigMessage.put(2L, basicConfigRequest);
+        basicConfigMessage.put(3L, "_bsCf");
+        basicConfigMessage.put(4L, (long) basicConfigTransaction);
+        sendEncryptedOpack(basicConfigMessage);
+        return readBasicConfigResponse(basicConfigTransaction);
+    }
+
+    private void sendEacsAndAwait() throws IOException, GeneralSecurityException {
+        if (eacsAlreadySent) throw new IllegalStateException("Erase request already sent.");
+        eacsAlreadySent = true;
+        LinkedHashMap<String, Object> eacsCommand = new LinkedHashMap<>();
+        eacsCommand.put("NeRDCommand", "NeRDCommandEACS");
+        int eacsTransaction = nextTransactionId();
+        callback.onLog("Sending erase command to device...");
+        LinkedHashMap<Object, Object> eacsMessage = new LinkedHashMap<>();
+        eacsMessage.put(1L, 1L);
+        eacsMessage.put(2L, eacsCommand);
+        eacsMessage.put(3L, "osrEventID");
+        eacsMessage.put(4L, (long) eacsTransaction);
+        sendEncryptedOpack(eacsMessage);
+
+        callback.onLog("Waiting for device confirmation...");
+        Object reportedState = null;
+        while (true) {
+            Map<Object, Object> message = readEncryptedOpack();
+            Object type = message.get(1L);
+            if ((type instanceof Number ? ((Number) type).longValue() : -1L) != 1) continue;
+            Object event = message.get(3L);
+            Object body = message.get(2L);
+            if ("osrEventID".equals(event) && body instanceof Map) {
+                Object state = ((Map<?, ?>) body).get("NeRDState");
+                if (state instanceof String) { reportedState = state; break; }
+            }
+        }
+        String state = (String) reportedState;
+        if ("NeRDStateEACSSuccess".equals(state)) {
+            callback.onLog("Device confirmed erase request. Finalizing...");
+            callback.onSessionFinished(true, "Erase started successfully. Your device will now reboot and wipe.");
+        } else if ("NeRDStateEACSFailed".equals(state)) {
+            callback.onSessionFinished(false, "Device declined the erase request.");
+        } else {
+            callback.onSessionFinished(false, "Unexpected device status received.");
         }
     }
 

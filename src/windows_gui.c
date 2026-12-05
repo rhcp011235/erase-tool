@@ -37,10 +37,11 @@
 #define ID_LIST 104
 #define ID_LOG 105
 #define ID_STATUS 106
+#define ID_DISCONNECT 107
 
 typedef struct { uint8_t address[6]; uint8_t type; int rssi; } DeviceEntry;
 
-static HWND g_hwndMain, g_hwndList, g_hwndLog, g_hwndStatus, g_hwndScan, g_hwndConfig, g_hwndErase;
+static HWND g_hwndMain, g_hwndList, g_hwndLog, g_hwndStatus, g_hwndScan, g_hwndConfig, g_hwndErase, g_hwndDisconnect;
 static recovery_usb *g_usb;
 static recovery_windows_hci g_hci;
 static CRITICAL_SECTION g_devicesLock;
@@ -48,6 +49,24 @@ static DeviceEntry g_devices[256];
 static int g_deviceCount;
 static volatile int g_scanning, g_sessionActive;
 static HANDLE g_scanThread;
+
+// A paired, config-checked session kept open after "Pair + Check" so "Erase" can
+// reuse it without a second pairing. Its fields reference each other by address,
+// so the whole struct is heap-allocated and freed together in free_held.
+typedef struct {
+    recovery_windows_connection connection;
+    recovery_windows_channel *channel;
+    recovery_windows_stream stream_state;
+    recovery_stream stream;
+    recovery_session session;
+} HeldSession;
+static HeldSession *g_held;
+static volatile int g_sessionHeld;
+
+// Defined with the session helpers below; declared here so start_scan (above
+// them) can drop a held session before it reuses the controller to scan.
+static void teardown_held_sync(void);
+static void update_controls(void);
 
 static void post_log(const char *text) {
     char *copy = _strdup(text);
@@ -120,6 +139,7 @@ static DWORD WINAPI scan_thread_proc(LPVOID unused) {
 
 static void start_scan(void) {
     if (g_scanning || g_sessionActive) return;
+    if (g_sessionHeld) teardown_held_sync();
     if (!g_usb) {
         g_usb = recovery_usb_discover();
         if (!g_usb) { post_log("No compatible WinUSB Bluetooth adapter found."); return; }
@@ -202,112 +222,215 @@ static int gui_prompt(void *context, char code[7]) {
     return ok_code ? 0 : -1;
 }
 
-typedef struct { uint8_t address[6]; uint8_t type; int erase; } SessionParams;
+typedef struct { uint8_t address[6]; uint8_t type; } SessionParams;
 
-static DWORD WINAPI session_thread_proc(LPVOID param) {
-    SessionParams *params = param;
-    recovery_windows_connection connection = {0};
-    recovery_windows_channel *channel = calloc(1, sizeof(*channel));
-    recovery_windows_stream stream_state = {0};
-    recovery_stream stream = {0};
-    recovery_session session = {0};
-    uint8_t key[64] = {0};
-    int success = 0;
-    /* Must fit the prefix plus the full recovery_profile.raw dump (1024 bytes),
-       so the Windows log shows the same complete BasicConfig the macOS CLI and
-       GUI do rather than a truncated copy. */
-    char buffer[1152];
-
-    if (!channel) goto done;
+// Connect, open the L2CAP channel, and run Pair-Setup into h. Returns 0 on a
+// verified, key-initialised session; on failure the caller frees h via free_held.
+static int connect_and_pair(HeldSession *h, const uint8_t address[6], uint8_t type) {
+    h->channel = calloc(1, sizeof(*h->channel));
+    if (!h->channel) { post_log("Out of memory."); return -1; }
     post_log("Connecting...");
-    if (recovery_windows_connect(&connection, &g_hci, params->address, params->type, 12000)) {
+    if (recovery_windows_connect(&h->connection, &g_hci, address, type, 12000)) {
         post_log("Connection failed.");
-        goto done;
+        return -1;
     }
-    if (recovery_windows_channel_open(channel, &connection, 27, 8000) ||
-        recovery_windows_stream_init(&stream_state, channel, 30000, &stream)) {
+    if (recovery_windows_channel_open(h->channel, &h->connection, 27, 8000) ||
+        recovery_windows_stream_init(&h->stream_state, h->channel, 30000, &h->stream)) {
         post_log("Failed to open the L2CAP channel.");
-        goto done;
+        return -1;
     }
     post_log("Connected. Starting pairing...");
     post_status("PAIRING");
-    if (recovery_pair(&stream, gui_prompt, NULL, key) || recovery_session_init(&session, &stream, key)) {
+    uint8_t key[64] = {0};
+    if (recovery_pair(&h->stream, gui_prompt, NULL, key) || recovery_session_init(&h->session, &h->stream, key)) {
         post_log("Pairing or session setup failed.");
         recovery_zero(key, sizeof(key));
-        goto done;
+        return -1;
     }
     recovery_zero(key, sizeof(key));
     post_log("Secure session established.");
+    return 0;
+}
 
+static void free_held(HeldSession *h) {
+    if (!h) return;
+    recovery_session_free(&h->session);
+    recovery_windows_stream_free(&h->stream_state);
+    if (h->channel) { recovery_windows_channel_free(h->channel); free(h->channel); }
+    if (h->connection.connected) recovery_windows_disconnect(&h->connection);
+    free(h);
+}
+
+static int report_erase_outcome(recovery_erase_result outcome, const char *state) {
+    char buffer[256];
+    if (outcome == RECOVERY_ERASE_REPORTED_SUCCESS) {
+        post_log("Device reported EACSSuccess. Verify erase completion on its screen.");
+        return 1;
+    }
+    if (outcome == RECOVERY_ERASE_NOT_SENT) {
+        post_log("Erase was not sent: recovery configuration did not match.");
+    } else if (outcome == RECOVERY_ERASE_REPORTED_FAILURE) {
+        snprintf(buffer, sizeof(buffer), "Device reported: %s", state);
+        post_log(buffer);
+    } else {
+        post_log("Erase outcome unknown after sending; inspect the device before any retry.");
+    }
+    return 0;
+}
+
+// "Pair + Check": pair, read BasicConfig, and keep the session open in g_held so
+// a later Erase can reuse it without pairing again.
+static DWORD WINAPI config_thread_proc(LPVOID param) {
+    SessionParams *params = param;
+    HeldSession *h = calloc(1, sizeof(*h));
+    int held = 0;
+    if (!h) { post_log("Out of memory."); goto done; }
+    if (connect_and_pair(h, params->address, params->type)) { free_held(h); goto done; }
     uint32_t transaction;
     recovery_random(&transaction, sizeof(transaction));
     transaction &= 0x7fffffff;
-
-    if (!params->erase) {
-        recovery_profile profile;
-        if (recovery_basicconfig(&session, transaction, &profile)) {
-            post_log("BasicConfig failed.");
-            goto cleanup_session;
-        }
-        snprintf(buffer, sizeof(buffer), "RecoveryMenu=%d version=%d messaging=%d OOB=%d EACS=%d",
-            profile.recovery_menu, profile.version, profile.messaging, profile.oob, profile.eacs);
-        post_log(buffer);
-        snprintf(buffer, sizeof(buffer), "Full device-reported BasicConfig: %s", profile.raw);
-        post_log(buffer);
-        success = 1;
-    } else {
-        post_status("ERASING");
-        char state[128];
-        recovery_erase_result outcome = recovery_erase(&session, transaction, state, sizeof(state));
-        if (outcome == RECOVERY_ERASE_REPORTED_SUCCESS) {
-            post_log("Device reported EACSSuccess. Verify erase completion on its screen.");
-            success = 1;
-        } else if (outcome == RECOVERY_ERASE_NOT_SENT) {
-            post_log("Erase was not sent: recovery configuration did not match.");
-        } else if (outcome == RECOVERY_ERASE_REPORTED_FAILURE) {
-            snprintf(buffer, sizeof(buffer), "Device reported: %s", state);
-            post_log(buffer);
-        } else {
-            post_log("Erase outcome unknown after sending; inspect the device before any retry.");
-        }
+    recovery_profile profile;
+    if (recovery_basicconfig(&h->session, transaction, &profile)) {
+        post_log("BasicConfig failed.");
+        free_held(h);
+        goto done;
     }
-cleanup_session:
-    recovery_session_free(&session);
+    /* Fits the prefix plus the full recovery_profile.raw dump (1024 bytes). */
+    char buffer[1152];
+    snprintf(buffer, sizeof(buffer), "RecoveryMenu=%d version=%d messaging=%d OOB=%d EACS=%d",
+        profile.recovery_menu, profile.version, profile.messaging, profile.oob, profile.eacs);
+    post_log(buffer);
+    snprintf(buffer, sizeof(buffer), "Full device-reported BasicConfig: %s", profile.raw);
+    post_log(buffer);
+    g_held = h;
+    g_sessionHeld = 1;
+    held = 1;
+    post_log("Session kept open. Erase will reuse this pairing with no second code.");
 done:
-    recovery_windows_stream_free(&stream_state);
-    if (channel) { recovery_windows_channel_free(channel); free(channel); }
-    if (connection.connected) recovery_windows_disconnect(&connection);
-    post_status(success ? "DONE" : "FAILED");
-    PostMessageA(g_hwndMain, WM_APP_SESSION_DONE, success, 0);
+    post_status(held ? "PAIRED" : "FAILED");
+    PostMessageA(g_hwndMain, WM_APP_SESSION_DONE, 0, 0);
     free(params);
     return 0;
 }
 
-static void start_session(int erase) {
-    if (g_sessionActive) return;
-    int index = (int)SendMessageA(g_hwndList, LB_GETCURSEL, 0, 0);
-    if (index == LB_ERR) { MessageBoxA(g_hwndMain, "Select a discovered device first.", "Erase Tool by @rhcp011235", MB_OK); return; }
-    if (erase) {
-        int choice = MessageBoxA(g_hwndMain,
-            "This sends the real erase command. It is irreversible, and the Windows "
-            "BLE transport has not been independently verified against real hardware. Continue?",
-            "Erase device?", MB_OKCANCEL | MB_ICONWARNING);
-        if (choice != IDOK) return;
+// "Erase" with no prior check: pair fresh, erase, tear down. recovery_erase runs
+// its own BasicConfig gate first, so the config check still precedes EACS.
+static DWORD WINAPI fresh_erase_thread_proc(LPVOID param) {
+    SessionParams *params = param;
+    HeldSession *h = calloc(1, sizeof(*h));
+    int success = 0;
+    if (!h) { post_log("Out of memory."); goto done; }
+    if (connect_and_pair(h, params->address, params->type)) { free_held(h); goto done; }
+    post_status("ERASING");
+    uint32_t transaction;
+    recovery_random(&transaction, sizeof(transaction));
+    transaction &= 0x7fffffff;
+    char state[128];
+    success = report_erase_outcome(recovery_erase(&h->session, transaction, state, sizeof(state)), state);
+    free_held(h);
+done:
+    post_status(success ? "DONE" : "FAILED");
+    PostMessageA(g_hwndMain, WM_APP_SESSION_DONE, 0, 0);
+    free(params);
+    return 0;
+}
+
+// "Erase" reusing the session kept open by "Pair + Check": no second pairing.
+static DWORD WINAPI held_erase_thread_proc(LPVOID unused) {
+    (void)unused;
+    HeldSession *h = g_held;
+    int success = 0;
+    if (h) {
+        post_status("ERASING");
+        uint32_t transaction;
+        recovery_random(&transaction, sizeof(transaction));
+        transaction &= 0x7fffffff;
+        char state[128];
+        success = report_erase_outcome(recovery_erase(&h->session, transaction, state, sizeof(state)), state);
     }
-    stop_scan();
+    g_sessionHeld = 0;
+    g_held = NULL;
+    free_held(h);
+    post_status(success ? "DONE" : "FAILED");
+    PostMessageA(g_hwndMain, WM_APP_SESSION_DONE, 0, 0);
+    return 0;
+}
+
+// Drop a held session on the UI thread. Safe because g_sessionActive gates any
+// concurrent controller use, so this is the only operation touching the HCI.
+static void teardown_held_sync(void) {
+    HeldSession *h = g_held;
+    g_held = NULL;
+    g_sessionHeld = 0;
+    free_held(h);
+}
+
+static void update_controls(void) {
+    int hasSel = SendMessageA(g_hwndList, LB_GETCURSEL, 0, 0) != LB_ERR;
+    EnableWindow(g_hwndConfig, !g_sessionActive && !g_sessionHeld && hasSel);
+    EnableWindow(g_hwndErase, !g_sessionActive && (g_sessionHeld || hasSel));
+    EnableWindow(g_hwndDisconnect, g_sessionHeld && !g_sessionActive);
+    SetWindowTextA(g_hwndScan, g_scanning ? "Stop scan" : "Scan");
+}
+
+static SessionParams *params_from_selection(void) {
+    int index = (int)SendMessageA(g_hwndList, LB_GETCURSEL, 0, 0);
+    if (index == LB_ERR) { MessageBoxA(g_hwndMain, "Select a discovered device first.", "Erase Tool by @rhcp011235", MB_OK); return NULL; }
     SessionParams *params = malloc(sizeof(*params));
-    if (!params) return;
+    if (!params) return NULL;
     EnterCriticalSection(&g_devicesLock);
-    if (index >= g_deviceCount) { LeaveCriticalSection(&g_devicesLock); free(params); return; }
+    if (index >= g_deviceCount) { LeaveCriticalSection(&g_devicesLock); free(params); return NULL; }
     memcpy(params->address, g_devices[index].address, 6);
     params->type = g_devices[index].type;
     LeaveCriticalSection(&g_devicesLock);
-    params->erase = erase;
+    return params;
+}
+
+static void start_config(void) {
+    if (g_sessionActive || g_sessionHeld) return;
+    SessionParams *params = params_from_selection();
+    if (!params) return;
+    stop_scan();
     g_sessionActive = 1;
-    EnableWindow(g_hwndConfig, FALSE);
-    EnableWindow(g_hwndErase, FALSE);
+    update_controls();
     post_status("CONNECTING");
-    CloseHandle(CreateThread(NULL, 0, session_thread_proc, params, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, config_thread_proc, params, 0, NULL));
+}
+
+static void start_erase(void) {
+    if (g_sessionActive) return;
+    SessionParams *params = NULL;
+    if (!g_sessionHeld) {
+        params = params_from_selection();
+        if (!params) return;
+    }
+    int choice = MessageBoxA(g_hwndMain,
+        g_sessionHeld
+            ? "This sends the real erase command over the pairing you already established. "
+              "It is irreversible, and the Windows BLE transport has not been independently "
+              "verified against real hardware. Continue?"
+            : "This will pair with the selected device and then send the real erase command. "
+              "It is irreversible, and the Windows BLE transport has not been independently "
+              "verified against real hardware. Continue?",
+        "Erase device?", MB_OKCANCEL | MB_ICONWARNING);
+    if (choice != IDOK) { free(params); return; }
+    stop_scan();
+    g_sessionActive = 1;
+    update_controls();
+    if (g_sessionHeld) {
+        CloseHandle(CreateThread(NULL, 0, held_erase_thread_proc, NULL, 0, NULL));
+    } else {
+        post_status("CONNECTING");
+        CloseHandle(CreateThread(NULL, 0, fresh_erase_thread_proc, params, 0, NULL));
+    }
+}
+
+static void do_disconnect(void) {
+    if (!g_sessionHeld || g_sessionActive) return;
+    post_log("Disconnecting held session.");
+    teardown_held_sync();
+    post_status("READY");
+    update_controls();
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -325,18 +448,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             g_hwndConfig = CreateWindowExA(0, "BUTTON", "Pair + Check", WS_CHILD | WS_VISIBLE,
                 204, 240, 180, 30, hwnd, (HMENU)(INT_PTR)ID_CONFIG, NULL, NULL);
             g_hwndErase = CreateWindowExA(0, "BUTTON", "ERASE (irreversible)", WS_CHILD | WS_VISIBLE,
-                16, 278, 360, 30, hwnd, (HMENU)(INT_PTR)ID_ERASE, NULL, NULL);
+                16, 278, 266, 30, hwnd, (HMENU)(INT_PTR)ID_ERASE, NULL, NULL);
+            g_hwndDisconnect = CreateWindowExA(0, "BUTTON", "Disconnect", WS_CHILD | WS_VISIBLE,
+                296, 278, 280, 30, hwnd, (HMENU)(INT_PTR)ID_DISCONNECT, NULL, NULL);
             CreateWindowExA(0, "STATIC", "Log", WS_CHILD | WS_VISIBLE, 16, 318, 100, 18, hwnd, NULL, NULL, NULL);
             g_hwndLog = CreateWindowExA(WS_EX_CLIENTEDGE, "EDIT", NULL,
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                 16, 338, 560, 220, hwnd, (HMENU)(INT_PTR)ID_LOG, NULL, NULL);
+            update_controls();
             return 0;
         }
         case WM_COMMAND:
+            // A held session belongs to one device; picking another drops it.
+            if (HIWORD(wparam) == LBN_SELCHANGE && LOWORD(wparam) == ID_LIST) {
+                if (g_sessionHeld && !g_sessionActive) {
+                    post_log("Selection changed; dropping the held session.");
+                    teardown_held_sync();
+                }
+                update_controls();
+                return 0;
+            }
             switch (LOWORD(wparam)) {
-                case ID_SCAN: if (g_scanning) stop_scan(); else start_scan(); return 0;
-                case ID_CONFIG: start_session(0); return 0;
-                case ID_ERASE: start_session(1); return 0;
+                case ID_SCAN: if (g_scanning) stop_scan(); else start_scan(); update_controls(); return 0;
+                case ID_CONFIG: start_config(); return 0;
+                case ID_ERASE: start_erase(); return 0;
+                case ID_DISCONNECT: do_disconnect(); return 0;
             }
             return 0;
         case WM_APP_LOG: {
@@ -365,12 +501,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
             SendMessageA(g_hwndList, LB_ADDSTRING, 0, (LPARAM)line);
             if (wasEmpty) SendMessageA(g_hwndList, LB_SETCURSEL, 0, 0);
             free(entry);
+            update_controls();
             return 0;
         }
         case WM_APP_SESSION_DONE:
             g_sessionActive = 0;
-            EnableWindow(g_hwndConfig, TRUE);
-            EnableWindow(g_hwndErase, TRUE);
+            update_controls();
             return 0;
         case WM_DESTROY:
             g_scanning = 0;

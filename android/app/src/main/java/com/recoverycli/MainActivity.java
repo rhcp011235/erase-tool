@@ -88,7 +88,14 @@ public final class MainActivity extends Activity {
     private DeviceListAdapter deviceAdapter;
     private TextView logView;
     private ScrollView logScroll;
-    private Button scanButton, configButton, eraseButton;
+    private Button scanButton, configButton, eraseButton, disconnectButton;
+
+    // A paired, config-checked session kept open after "Pair + Check" so "Erase"
+    // can reuse it with no second pairing. The socket is held open until erase,
+    // disconnect, a new scan, or a different selection drops it.
+    private volatile boolean sessionHeld = false;
+    private BluetoothSocket heldSocket;
+    private NearbyRecoverySession heldSession;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -139,6 +146,11 @@ public final class MainActivity extends Activity {
         deviceListView.setBackgroundColor(COLOR_CARD);
         deviceListView.setDivider(null);
         deviceListView.setOnItemClickListener((AdapterView<?> parent, View view, int position, long id) -> {
+            // A held session belongs to one device; picking another drops it.
+            if (sessionHeld && !sessionActive) {
+                log("Selection changed; dropping the held session.");
+                closeHeld();
+            }
             DeviceListAdapter.Entry entry = (DeviceListAdapter.Entry) deviceAdapter.getItem(position);
             deviceAdapter.setSelected(entry.device);
             updateControlsState();
@@ -166,19 +178,29 @@ public final class MainActivity extends Activity {
 
         configButton = new Button(this);
         configButton.setText("Pair + Check");
-        configButton.setOnClickListener(v -> connectAndRun(false));
+        configButton.setOnClickListener(v -> startCheck());
         buttonRow.addView(configButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         root.addView(buttonRow);
+
+        LinearLayout eraseRow = new LinearLayout(this);
+        eraseRow.setOrientation(LinearLayout.HORIZONTAL);
 
         eraseButton = new Button(this);
         eraseButton.setText("ERASE (irreversible)");
         eraseButton.setTextColor(COLOR_RED);
         eraseButton.setOnClickListener(v -> confirmErase());
-        LinearLayout.LayoutParams eraseParams = new LinearLayout.LayoutParams(
+        eraseRow.addView(eraseButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f));
+
+        disconnectButton = new Button(this);
+        disconnectButton.setText("Disconnect");
+        disconnectButton.setOnClickListener(v -> disconnectHeld());
+        eraseRow.addView(disconnectButton, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout.LayoutParams eraseRowParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        eraseParams.topMargin = 8;
-        root.addView(eraseButton, eraseParams);
+        eraseRowParams.topMargin = 8;
+        root.addView(eraseRow, eraseRowParams);
 
         TextView logLabel = new TextView(this);
         logLabel.setText("Log");
@@ -215,8 +237,9 @@ public final class MainActivity extends Activity {
             boolean empty = deviceAdapter.getCount() == 0;
             emptyListLabel.setVisibility(empty ? View.VISIBLE : View.GONE);
             deviceListView.setVisibility(empty ? View.GONE : View.VISIBLE);
-            configButton.setEnabled(hasSelection && !sessionActive);
-            eraseButton.setEnabled(hasSelection && !sessionActive);
+            configButton.setEnabled(hasSelection && !sessionActive && !sessionHeld);
+            eraseButton.setEnabled(!sessionActive && (sessionHeld || hasSelection));
+            disconnectButton.setEnabled(sessionHeld && !sessionActive);
             scanButton.setText(scanning ? "Stop scan" : "Scan");
         });
     }
@@ -301,6 +324,7 @@ public final class MainActivity extends Activity {
         }
         bleScanner = bluetoothAdapter.getBluetoothLeScanner();
         if (bleScanner == null) { log("BLE scanner unavailable on this phone."); return; }
+        if (sessionHeld) closeHeld();
         deviceAdapter.clear();
         setStatus("SCANNING", COLOR_CYAN_DARK);
         log("Scanning for nearby recovery devices...");
@@ -325,16 +349,117 @@ public final class MainActivity extends Activity {
     // ---------------------------------------------------------------- Connect / pair / erase
 
     private void confirmErase() {
-        BluetoothDevice device = deviceAdapter.getSelected();
-        if (device == null) return;
+        final boolean held = sessionHeld;
+        if (!held && deviceAdapter.getSelected() == null) {
+            Toast.makeText(this, "Select a discovered device first", Toast.LENGTH_SHORT).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Erase device?")
-                .setMessage("This sends the real erase command to " + safeAddress(device) +
-                        ". It is irreversible, and the Android BLE transport has not been " +
-                        "independently verified against real hardware. Continue?")
-                .setPositiveButton("Erase", (d, w) -> connectAndRun(true))
+                .setMessage(held
+                        ? "This sends the real erase command over the pairing you already established. " +
+                          "It is irreversible, and the Android BLE transport has not been independently " +
+                          "verified against real hardware. Continue?"
+                        : "This will pair with the selected device and then send the real erase command. " +
+                          "It is irreversible, and the Android BLE transport has not been independently " +
+                          "verified against real hardware. Continue?")
+                .setPositiveButton("Erase", (d, w) -> { if (held) eraseHeld(); else connectAndRun(true); })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    /** Shared protocol callback: logs, prompts for the PIN, reports the outcome. */
+    private NearbyRecoverySession.SessionCallback sessionCallback() {
+        return new NearbyRecoverySession.SessionCallback() {
+            @Override public void onLog(String message) { log(message); }
+
+            @Override public String onRequestPairingPin() { return promptForSixDigitPin(); }
+
+            @Override public void onBasicConfigReceived(Map<String, Object> profile, boolean audited) {
+                log("BasicConfig: " + profile + " (audited=" + audited + ")");
+            }
+
+            @Override public void onSessionFinished(boolean success, String message) {
+                log((success ? "DONE: " : "FAILED: ") + message);
+                mainHandler.post(() -> setStatus(success ? "DONE" : "FAILED", success ? COLOR_GREEN : COLOR_RED));
+            }
+        };
+    }
+
+    // "Pair + Check": pair and read config, then keep the session open (heldSession).
+    private void startCheck() {
+        BluetoothDevice device = deviceAdapter.getSelected();
+        if (device == null) {
+            Toast.makeText(this, "Select a discovered device first", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (sessionActive || sessionHeld) return;
+        stopScan();
+        sessionActive = true;
+        setStatus("CONNECTING", COLOR_AMBER);
+        updateControlsState();
+        new Thread(() -> runCheck(device), "RecoveryCheckThread").start();
+    }
+
+    private void runCheck(BluetoothDevice device) {
+        BluetoothSocket socket = null;
+        try {
+            log("Connecting to " + safeAddress(device) + "...");
+            socket = device.createInsecureL2capChannel(L2CAP_PSM_NERD);
+            socket.connect();
+            log("Connected. Starting pairing...");
+            mainHandler.post(() -> setStatus("PAIRING", COLOR_CYAN_DARK));
+            NearbyRecoverySession session = new NearbyRecoverySession(
+                    socket.getInputStream(), socket.getOutputStream(), sessionCallback());
+            if (session.pairAndCheck()) {
+                heldSocket = socket;
+                heldSession = session;
+                sessionHeld = true;
+                socket = null; // handed off; keep it open for the reused erase
+                mainHandler.post(() -> setStatus("PAIRED", COLOR_GREEN));
+            }
+        } catch (IOException | SecurityException e) {
+            log("Connection failed: " + e.getMessage());
+            mainHandler.post(() -> setStatus("FAILED", COLOR_RED));
+        } finally {
+            if (socket != null) try { socket.close(); } catch (IOException ignored) { }
+            sessionActive = false;
+            updateControlsState();
+        }
+    }
+
+    // "Erase" reusing the session kept open by "Pair + Check": no second pairing.
+    private void eraseHeld() {
+        if (!sessionHeld || heldSession == null) return;
+        final NearbyRecoverySession session = heldSession;
+        sessionActive = true;
+        mainHandler.post(() -> setStatus("ERASING", COLOR_RED));
+        updateControlsState();
+        new Thread(() -> {
+            try {
+                session.eraseOnHeldSession();
+            } finally {
+                closeHeld();
+                sessionActive = false;
+                updateControlsState();
+            }
+        }, "RecoveryEraseThread").start();
+    }
+
+    private void disconnectHeld() {
+        if (!sessionHeld || sessionActive) return;
+        log("Disconnecting held session.");
+        closeHeld();
+        setStatus("READY", COLOR_SURFACE);
+        updateControlsState();
+    }
+
+    private void closeHeld() {
+        sessionHeld = false;
+        heldSession = null;
+        BluetoothSocket socket = heldSocket;
+        heldSocket = null;
+        if (socket != null) try { socket.close(); } catch (IOException ignored) { }
     }
 
     private void connectAndRun(boolean erase) {
@@ -359,22 +484,8 @@ public final class MainActivity extends Activity {
             socket.connect();
             log("Connected. Starting pairing...");
             mainHandler.post(() -> setStatus("PAIRING", COLOR_CYAN_DARK));
-            BluetoothSocket finalSocket = socket;
             NearbyRecoverySession session = new NearbyRecoverySession(
-                    finalSocket.getInputStream(), finalSocket.getOutputStream(), new NearbyRecoverySession.SessionCallback() {
-                @Override public void onLog(String message) { log(message); }
-
-                @Override public String onRequestPairingPin() { return promptForSixDigitPin(); }
-
-                @Override public void onBasicConfigReceived(Map<String, Object> profile, boolean audited) {
-                    log("BasicConfig: " + profile + " (audited=" + audited + ")");
-                }
-
-                @Override public void onSessionFinished(boolean success, String message) {
-                    log((success ? "DONE: " : "FAILED: ") + message);
-                    mainHandler.post(() -> setStatus(success ? "DONE" : "FAILED", success ? COLOR_GREEN : COLOR_RED));
-                }
-            });
+                    socket.getInputStream(), socket.getOutputStream(), sessionCallback());
             if (erase) mainHandler.post(() -> setStatus("ERASING", COLOR_RED));
             session.run(erase);
         } catch (IOException | SecurityException e) {
