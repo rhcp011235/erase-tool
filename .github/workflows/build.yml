@@ -144,17 +144,30 @@ jobs:
           cp erase-tool-android-debug/app-debug.apk erase-tool-android-debug.apk
           sha256sum erase-tool-macos.zip erase-tool-windows.zip erase-tool-android-debug.apk > SHA256SUMS.txt
 
-      # This is a rolling release: every green build on main overwrites the
-      # same "latest" tag instead of piling up a new release each time, so
-      # the only extra storage it costs is one release's worth of assets.
+      - name: Build metadata
+        run: echo "BUILD_DATE=$(date -u '+%Y-%m-%d %H:%M UTC')" >> "$GITHUB_ENV"
+
+      # Delete the previous rolling release AND its tag so the recreated one
+      # below gets a fresh creation date. Without this, reusing the "latest"
+      # tag keeps the original date, so the Releases page shows a stale "N days
+      # ago" even though the attached binaries are current. "|| true" covers
+      # the very first run, when there is nothing to delete yet.
+      - name: Clear previous rolling release
+        run: gh release delete latest --repo "${{ github.repository }}" --cleanup-tag --yes || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # This is a rolling release: every green build on main replaces the same
+      # "latest" release instead of piling up a new one each time, so the only
+      # extra storage it costs is one release's worth of assets.
       - name: Publish "latest"
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: "Latest build (${{ github.sha }})"
+          name: "Latest build ${{ env.BUILD_DATE }} (${{ github.sha }})"
           make_latest: true
           body: |
-            Built automatically from commit ${{ github.sha }} on main. This release is overwritten on every successful build, so it always reflects the current main branch rather than a fixed version. See the repo's other tags for a fixed snapshot instead.
+            Built automatically from commit ${{ github.sha }} on main at ${{ env.BUILD_DATE }}. This release is replaced on every successful build, so it always reflects the current main branch rather than a fixed version. See the repo's other tags for a fixed snapshot instead.
 
             None of these binaries send the real erase command without an explicit confirmation on top of selecting a device. See README.md and VALIDATION.md for what's actually been tested against real hardware and what hasn't.
           files: |
