@@ -81,3 +81,7 @@ The GUI apps do the same thing with buttons instead: Scan, Pair + Check, and a s
 ## A note on what this is for
 
 I own the phone I tested this against and used it in exactly the state the feature is meant for, locked out with no network. This is not a tool for getting into someone else's device, and the pairing step requires reading a code off the target phone's own screen, so it's not something that works silently or at a distance on a device you don't have physical access to.
+
+## Credits
+
+The initial idea and the first public description of this flow came from [dreampiggy/nearby-recovery-eacs](https://github.com/dreampiggy/nearby-recovery-eacs). That work is what pointed the way here, and cross-checking against it is a big part of why the protocol details in this reimplementation can be trusted. Thanks to them for doing the groundwork and publishing it openly — this clean-room rebuild would have been a lot harder to get right without it.
