@@ -95,14 +95,10 @@ static NSColor *ColorHex(NSString *hex) {
 
     NSView *root = self.window.contentView;
 
-    NSTextField *title = [NSTextField labelWithString:@"Erase Tool by @rhcp011235"];
-    title.font = [NSFont boldSystemFontOfSize:22];
-    title.textColor = ColorHex(@"E5B84B");
-    title.frame = NSMakeRect(24, 590, 300, 30);
-    [root addSubview:title];
-
+    // The app name shows in the window title bar, so there's no in-content
+    // title label here -- it would just repeat it.
     self.statusBadge = [NSTextField labelWithString:@"IDLE"];
-    self.statusBadge.frame = NSMakeRect(24, 555, 120, 26);
+    self.statusBadge.frame = NSMakeRect(24, 575, 120, 26);
     self.statusBadge.textColor = ColorHex(@"F8FAFC");
     self.statusBadge.bezeled = NO;
     self.statusBadge.alignment = NSTextAlignmentCenter;
