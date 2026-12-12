@@ -24,6 +24,37 @@ Not confirmed, on purpose:
 - The actual erase command. The status response includes a field called NeRDSupportsEACS which is false on the phone I tested with, and the Windows tool this was reverse engineered from sends the erase command anyway regardless of that flag. There's also a second field, NeRDEraseEnabled, also false, that none of the tools involved (this one, the original Windows tool, or the Android app it was cross-checked against) appear to check before sending. I don't know what either flag actually gates without sending the command and finding out, and that's not a reversible way to find out. If you choose to test this yourself, that's your call to make on your own device, but every client here requires an explicit confirmation before it will send it.
 - The Windows client only exists as cross-compiled binaries checked with mingw. There's no Windows machine or WinUSB Bluetooth adapter available to actually run it against hardware, so the BLE/USB transport layer on that platform is unverified in practice even though it mirrors the macOS code that has been tested.
 
+## Supported devices
+
+This is a reimplementation of the same "nearby device" flow Apple ships as **Restore your iPhone or iPad with a nearby device**. Per [Apple's own support page](https://support.apple.com/en-us/121133), the feature works on the devices below, and the device standing in as the nearby helper needs **iOS 18 / iPadOS 18 or later**. That list is Apple's, not something confirmed here — see the section above for what this tool has actually been run against (one real iPhone; model and iOS not pinned down, and nothing on iPad at all).
+
+**iPhone**
+
+- iPhone Duo
+- iPhone 18 Pro Max
+- iPhone 18 Pro
+- iPhone 17 models
+- iPhone Air
+- iPhone 16e
+- iPhone 16 models
+- iPhone 15 Pro models
+
+**iPad Pro**
+
+- iPad Pro (M4 and M5) models
+- iPad Pro 12.9-inch (5th–6th generation)
+- iPad Pro 11-inch (3rd–4th generation)
+
+**iPad Air**
+
+- iPad Air (M2, M3, and M4) models
+- iPad Air (5th generation)
+
+**iPad mini and iPad**
+
+- iPad mini (A17 Pro)
+- iPad (A16)
+
 ## Layout
 
 - `src/` is the shared protocol core (SRP, OPACK encoding, ChaCha20-Poly1305, framing) plus a transport implementation per platform: CoreBluetooth for macOS, raw HCI over a WinUSB Bluetooth adapter for Windows.
