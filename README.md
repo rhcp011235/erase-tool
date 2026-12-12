@@ -26,7 +26,9 @@ Not confirmed, on purpose:
 
 ## Supported devices
 
-This is a reimplementation of the same "nearby device" flow Apple ships as **Restore your iPhone or iPad with a nearby device**. Per [Apple's own support page](https://support.apple.com/en-us/121133), the feature works on the devices below, and the device standing in as the nearby helper needs **iOS 18 / iPadOS 18 or later**. That list is Apple's, not something confirmed here — see the section above for what this tool has actually been run against (one real iPhone; model and iOS not pinned down, and nothing on iPad at all).
+This is a reimplementation of the same "nearby device" flow Apple ships as **Restore your iPhone or iPad with a nearby device**. Per [Apple's own support page](https://support.apple.com/en-us/121133), the feature works on the devices below, and the device standing in as the nearby helper needs **iOS 18 / iPadOS 18 or later**. That list is Apple's, not a per-device claim from here.
+
+What's actually been exercised is one real iPhone (model and iOS not pinned down) and no iPad at all — but on that phone the whole flow short of the wipe is confirmed working: discovery, the full pairing handshake, and the status read. The erase command runs over that same verified session, so if it gets that far it should go through; it just hasn't been fired, so it's untested rather than unproven. See the confirmed/not-confirmed section above for the detail.
 
 **iPhone**
 
