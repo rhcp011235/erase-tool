@@ -14,7 +14,6 @@ import android.bluetooth.le.ScanResult;
 import android.bluetooth.le.ScanSettings;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -67,7 +66,6 @@ public final class MainActivity extends Activity {
     private static final int COLOR_BG = Color.parseColor("#000000");
     private static final int COLOR_CARD = Color.parseColor("#0D1117");
     private static final int COLOR_SURFACE = Color.parseColor("#161B22");
-    private static final int COLOR_GOLD = Color.parseColor("#E5B84B");
     private static final int COLOR_TEXT_MAIN = Color.parseColor("#F8FAFC");
     private static final int COLOR_TEXT_MUTED = Color.parseColor("#94A3B8");
     private static final int COLOR_CYAN_DARK = Color.parseColor("#0284C7");
@@ -117,13 +115,8 @@ public final class MainActivity extends Activity {
         root.setBackgroundColor(COLOR_BG);
         root.setPadding(32, 72, 32, 32);
 
-        TextView title = new TextView(this);
-        title.setText("Erase Tool by @rhcp011235");
-        title.setTextColor(COLOR_GOLD);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setTextSize(24);
-        root.addView(title);
-
+        // The app name already shows in the action bar (manifest android:label),
+        // so there's no in-content title here -- it would just repeat it.
         statusBadge = new TextView(this);
         statusBadge.setPadding(24, 12, 24, 12);
         statusBadge.setTextColor(COLOR_TEXT_MAIN);
